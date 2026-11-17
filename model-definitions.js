@@ -12,6 +12,7 @@
     { id: 'doom-300', name: 'Doom Cube 300', w: 450, h: 450 },
     { id: 'doom-350', name: 'Doom Cube 350', w: 500, h: 500 },
     { id: 'enderwire', name: 'EnderWire', w: 248, h: 266 },
+    { id: 'annex-k3', name: 'Annex K3', w: 271, h: 280 },
   ];
   root.MODEL_DEFINITIONS = [{
     schemaVersion: 1,

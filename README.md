@@ -7,7 +7,7 @@ A web-based graphical layout planner for the [FizzysTech Electronics Management 
 - 🖥️ **2D Layout Editor** — Drag-and-drop components onto a hex grid
 - 🎨 **3D Visualization** — Real STL backplane renders with Three.js
 - 🔍 **110+ Components** — MCUs, PSUs, SBCs, fans, cable ducts and more
-- 🖨️ **11 Printer Models** — Voron V0, V2.4, Trident, Switchwire, Micron, Doom Cube, EnderWire
+- 🖨️ **13 Printer Models** — Voron V0, V2.4, Trident, Switchwire, Micron, Doom Cube, EnderWire, Annex K3
 - 💾 **Save/Load** — Export layouts as JSON
 - 📋 **BOM & Checklist** — Parts list with print/CSV export
 - 📸 **PNG Export** — Screenshot your layout in 2D or 3D
@@ -17,6 +17,7 @@ A web-based graphical layout planner for the [FizzysTech Electronics Management 
 | Printer | Backplane Size |
 |---------|---------------|
 | Voron V0 — 120mm | 226 × 124mm |
+| Voron V2.4 — 250mm | 330 × 330mm |
 | Voron V2.4 — 300mm | 420 × 420mm |
 | Voron V2.4 — 350mm | 470 × 470mm |
 | Voron Trident — 250mm | 370 × 370mm |
@@ -27,6 +28,7 @@ A web-based graphical layout planner for the [FizzysTech Electronics Management 
 | Doom Cube 300 | 450 × 450mm |
 | Doom Cube 350 | 500 × 500mm |
 | EnderWire | 248 × 266mm |
+| Annex K3 | 271 × 280mm |
 
 ## Quick Start
 

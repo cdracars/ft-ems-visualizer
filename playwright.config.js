@@ -7,14 +7,14 @@ module.exports = defineConfig({
   retries: process.env.CI ? 2 : 0,
   reporter: 'line',
   use: {
-  baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://127.0.0.1:4173',
     baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://127.0.0.1:4173',
     trace: 'retain-on-failure',
   },
-  webServer: {
-    command: 'vite --host 127.0.0.1 --port 4173',
+  // The app entry is TypeScript (src/main.ts), so tests need the Vite server;
+  // a plain static server cannot serve it. Set PLAYWRIGHT_BASE_URL to test an
+  // already-running server instead.
   webServer: process.env.PLAYWRIGHT_BASE_URL ? undefined : {
-    command: `${process.platform === 'win32' ? 'python' : 'python3'} -m http.server 4173 --bind 127.0.0.1`,
+    command: 'npx vite --host 127.0.0.1 --port 4173 --strictPort',
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: !process.env.CI,
   },

@@ -5,9 +5,15 @@ import * as THREE from 'three';
 import * as LayoutUI from './ui/layout-ui';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+// UMD helpers shared with the Node unit tests. Imported for their side effect:
+// each one publishes its API on globalThis (LayoutCore, ModelDefinition,
+// MODEL_DEFINITIONS, PRINTER_MODEL_CATALOG), which the code below reads.
+import '../layout-core.js';
+import '../model-definition.js';
+import '../model-definitions.js';
 
 // ============== DATA ==============
-const PRINTERS = [
+const BASE_PRINTERS = [
   { id: 'v0-120',       name: 'Voron V0 — 120mm',       w: 226, h: 124, frameStls: [
     { stl: 'ems-files/FT-EMS Frame-v0.stl' },
   ]},
@@ -42,7 +48,11 @@ const PRINTERS = [
     { stl: 'ems-files/ft-ems-trident-doom-rear-3-4.stl' },
     { stl: 'ems-files/ft-ems-trident-doom-rear-4-4.stl' },
   ]},
-  { id: 'sw',           name: 'Voron Switchwire',        w: 280, h: 177, frameStls: [
+  { id: 'sw',           name: 'Voron Switchwire',        w: 280, h: 177, frameYaw: -90, exclusionZones: [
+    // Rounded outward from the raised rail's transformed STL bounds:
+    // x 52.606..257.606, y 17.919..38.178 mm.
+    { id: 'switchwire-raised-rail', name: 'Raised electronics rail', rect: { x: 52, y: 17, w: 206, h: 22 } },
+  ], frameStls: [
     { stl: 'ems-files/FT EMS SW Frame V2.stl' },
   ]},
   { id: 'micron-180',   name: 'Micron 180',              w: 280, h: 287, frameStls: [
@@ -66,7 +76,11 @@ const PRINTERS = [
   { id: 'enderwire',    name: 'EnderWire',               w: 248, h: 266, frameStls: [
     { stl: 'ems-files/FT_ems_swc_v2_frame.stl' },
   ]},
+  { id: 'annex-k3',     name: 'Annex K3',                w: 271, h: 280, frameStls: [
+    { stl: 'ems-files/ft-ems-annex-k3-frame.stl' },
+  ]},
 ];
+const PRINTERS = ModelDefinition.applyModelDefinitions(BASE_PRINTERS, window.MODEL_DEFINITIONS);
 
 const CATEGORIES = [
   { id: 'mcu', name: 'MCU / Controller Boards', color: '#4e79a7', items: [
@@ -194,11 +208,20 @@ const SA_WEIGHTS = {
 };
 
 // ============== STATE ==============
+const LOCAL_DEVELOPMENT_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const IS_LOCAL_DEVELOPMENT = LOCAL_DEVELOPMENT_HOSTS.has(location.hostname);
+const AUTHORING_MODE = IS_LOCAL_DEVELOPMENT && new URLSearchParams(location.search).get('mode') === 'authoring';
+let customExclusionZones = [];
 let printer = PRINTERS[6];
 let placed = [];
 let selected = null;
 let nextId = 1;
 let currentView = '2d';
+let topDown3D = false;
+let topDownDrawStart = null;
+let topDownDrawPreview = null;
+let topDownSelectedZoneId = null;
+let topDownZoneDrag = null;
 
 const PREFERENCES_STORAGE_KEY = 'ft-ems-preferences';
 const VALID_THEMES = new Set(['classic', 'readable-dark', 'light']);
@@ -231,6 +254,7 @@ const cvs = document.getElementById('canvas');
 const ctx = cvs.getContext('2d');
 let scale = 1.5, panX = 60, panY = 60;
 let dragging = null, panning = false, panStart = {x:0,y:0};
+let authoringDrawing = false, authoringDrag = null, authoringPreview = null;
 
 const HEX_SPACING = 11; // 11mm between columns (22mm center-to-center hex grid)
 const HEX_ROW = 11 * Math.sqrt(3); // ~19.05mm between rows
@@ -305,7 +329,7 @@ function processThumbQueue() {
 
 
 // 3D Scene
-let scene3d, camera3d, renderer3d, controls3d;
+let scene3d, camera3d, topDownCamera, renderer3d, controls3d;
 let stlCache = {};
 const stlLoads = new Map();
 let sceneBuildVersion = 0;
@@ -390,15 +414,23 @@ function setTheme(theme) {
 function init() {
   const preferences = readPreferences();
   initTheme();
+  document.getElementById('authoring-controls').hidden = !AUTHORING_MODE;
+  document.getElementById('btn-topdown').hidden = !AUTHORING_MODE;
   const sel = document.getElementById('printer');
   PRINTERS.forEach(p => {
     const opt = document.createElement('option');
     opt.value = p.id; opt.textContent = p.name;
     sel.appendChild(opt);
   });
+  const customOption = document.createElement('option');
+  customOption.value = 'custom';
+  customOption.textContent = 'Custom frame';
+  sel.appendChild(customOption);
   const savedPrinter = PRINTERS.find(p => p.id === preferences.printerId);
   if (savedPrinter) printer = savedPrinter;
   sel.value = printer.id;
+  renderAuthoringZones();
+  updateFrameDimensions();
   buildLibrary();
   const search = document.getElementById('search');
   search.value = preferences.search;
@@ -471,11 +503,14 @@ function setView(v) {
   document.getElementById('btn-3d').classList.toggle('btn-active', v === '3d');
   document.getElementById('canvas').style.display = v === '2d' ? 'block' : 'none';
   document.getElementById('view-3d').style.display = v === '3d' ? 'block' : 'none';
+  updateTopDownDrawingSurface();
   updateObjectToolbar();
   document.getElementById('canvas-info').textContent = v === '2d'
     ? 'Scroll: Zoom | Alt+Drag: Pan | R: Rotate | D: Duplicate | L: Lock | Del: Remove'
     : 'Drag: Orbit | Scroll: Zoom | Right-drag: Pan';
-  if (v === '2d') { resizeCanvas(); draw(); }
+  if (v === '2d') {
+    resizeCanvas(); draw();
+  }
   else if (location.protocol === 'file:') {
     const status = document.getElementById('view-3d-status');
     status.textContent = '3D models cannot load from a file:// page. Run ./start.sh (or start-windows.bat), then open http://localhost:8080.';
@@ -485,10 +520,224 @@ function setView(v) {
 
 // ============== PRINTER ==============
 function onPrinterChange() {
-  printer = PRINTERS.find(p => p.id === document.getElementById('printer').value);
+  const selectedId = document.getElementById('printer').value;
+  if (selectedId === 'custom') {
+    updateCustomFrameVisibility();
+    updateCustomExclusionVisibility();
+    return;
+  }
+  printer = PRINTERS.find(p => p.id === selectedId);
+  topDownSelectedZoneId = null;
+  const rename = document.getElementById('authoring-rename');
+  if (rename) rename.disabled = true;
+  renderAuthoringZones();
+  updateFrameDimensions();
   writePreferences({ printerId: printer.id });
   centerView(); draw();
   if (currentView === '3d') refresh3DScene();
+}
+
+function setPerspective3D() {
+  topDown3D = false;
+  if (controls3d) controls3d.enabled = true;
+  setView('3d');
+}
+
+function setTopDown3D() {
+  topDown3D = true;
+  if (controls3d) controls3d.enabled = false;
+  setView('3d');
+}
+
+function updateTopDownDrawingSurface() {
+  const layer = document.getElementById('topdown-draw-layer');
+  if (!layer) return;
+  layer.classList.toggle('active', AUTHORING_MODE && topDown3D && currentView === '3d');
+  if (topDown3D && currentView === '3d') resizeTopDownDrawingSurface();
+}
+
+function updateFrameDimensions() {
+  updateCustomFrameVisibility();
+  updateCustomExclusionVisibility();
+  document.getElementById('frame-dimensions').textContent =
+    `${printer.id === 'custom' ? 'Custom frame' : printer.name}: ${printer.w} × ${printer.h} mm`;
+}
+
+function updateCustomFrameVisibility() {
+  const controls = document.getElementById('custom-frame-controls');
+  const select = document.getElementById('printer');
+  controls.hidden = !select || select.value !== 'custom';
+}
+
+function updateCustomExclusionVisibility() {
+  const controls = document.getElementById('custom-exclusion-controls');
+  const select = document.getElementById('printer');
+  if (controls) controls.hidden = !select || select.value !== 'custom';
+  renderCustomExclusions();
+}
+
+function applyCustomFrame() {
+  const width = Number(document.getElementById('custom-frame-width').value);
+  const height = Number(document.getElementById('custom-frame-height').value);
+  const status = document.getElementById('frame-dimensions');
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    status.textContent = 'Enter positive width and height values.';
+    return;
+  }
+
+  printer = { id: 'custom', name: `Custom — ${width}×${height}mm`, w: width, h: height, exclusionZones: customExclusionZones };
+  const select = document.getElementById('printer');
+  let option = select.querySelector('option[value="custom"]');
+  if (!option) {
+    option = document.createElement('option');
+    option.value = 'custom';
+    select.appendChild(option);
+  }
+  option.textContent = printer.name;
+  select.value = 'custom';
+  updateFrameDimensions();
+  centerView();
+  draw();
+  if (currentView === '3d') refresh3DScene();
+}
+
+function addCustomExclusion() {
+  const zone = {
+    id: document.getElementById('custom-exclusion-id').value.trim(),
+    name: document.getElementById('custom-exclusion-name').value.trim(),
+    type: 'custom',
+    rect: {
+      x: Number(document.getElementById('custom-exclusion-x').value),
+      y: Number(document.getElementById('custom-exclusion-y').value),
+      w: Number(document.getElementById('custom-exclusion-width').value),
+      h: Number(document.getElementById('custom-exclusion-height').value),
+    },
+  };
+  if (!zone.id || !zone.name || ![zone.rect.x, zone.rect.y, zone.rect.w, zone.rect.h].every(Number.isFinite) || zone.rect.w <= 0 || zone.rect.h <= 0) return;
+  if (customExclusionZones.some(existing => existing.id === zone.id)) return;
+  customExclusionZones.push(zone);
+  if (printer.id === 'custom') printer.exclusionZones = customExclusionZones;
+  renderCustomExclusions();
+  draw();
+}
+
+function renderCustomExclusions() {
+  const list = document.getElementById('custom-exclusion-list');
+  if (!list) return;
+  list.replaceChildren(...customExclusionZones.map(zone => {
+    const row = document.createElement('div');
+    row.dataset.testid = 'custom-exclusion-row';
+    row.textContent = `${zone.name} — ${formatMm(zone.rect.w)} × ${formatMm(zone.rect.h)} mm`;
+    return row;
+  }));
+}
+
+function renderAuthoringZones() {
+  const list = document.getElementById('authoring-zone-list');
+  if (!list) return;
+  list.replaceChildren(...(printer.exclusionZones || []).map(zone => {
+    const row = document.createElement('div');
+    row.className = 'authoring-zone-row';
+    row.classList.toggle('selected', zone.id === topDownSelectedZoneId);
+    row.title = 'Select exclusion';
+    row.addEventListener('click', () => selectAuthoringZone(zone.id));
+    const label = document.createElement('span');
+    label.className = 'authoring-zone-label';
+    label.textContent = `${zone.name || zone.id} — ${formatMm(zone.rect?.w)} × ${formatMm(zone.rect?.h)} mm`;
+    const remove = document.createElement('button');
+    remove.className = 'authoring-zone-delete';
+    remove.type = 'button';
+    remove.title = `Delete ${zone.name || zone.id}`;
+    remove.setAttribute('aria-label', `Delete ${zone.name || zone.id}`);
+    remove.textContent = '×';
+    remove.addEventListener('click', event => {
+      event.stopPropagation();
+      deleteAuthoringZone(zone.id);
+    });
+    row.append(label, remove);
+    return row;
+  }));
+}
+
+function selectAuthoringZone(id) {
+  topDownSelectedZoneId = id;
+  const zone = (printer.exclusionZones || []).find(item => item.id === id);
+  const input = document.getElementById('authoring-zone-name');
+  const rename = document.getElementById('authoring-rename');
+  if (zone && input) input.value = zone.name || zone.id;
+  if (rename) rename.disabled = !zone;
+  renderAuthoringZones();
+  if (currentView === '3d' && topDown3D) drawTopDownPreview();
+  draw();
+}
+
+function renameSelectedAuthoringZone() {
+  const zone = (printer.exclusionZones || []).find(item => item.id === topDownSelectedZoneId);
+  const name = document.getElementById('authoring-zone-name').value.trim();
+  if (!zone || !name) return;
+  zone.name = name;
+  renderAuthoringZones();
+  drawTopDownPreview();
+  draw();
+}
+
+function formatMm(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return '';
+  return String(Math.round(number * 10) / 10);
+}
+
+function deleteAuthoringZone(id) {
+  printer.exclusionZones = (printer.exclusionZones || []).filter(zone => zone.id !== id);
+  if (topDownSelectedZoneId === id) topDownSelectedZoneId = null;
+  renderAuthoringZones();
+  drawTopDownPreview();
+  draw();
+  if (currentView === '3d') refresh3DScene();
+}
+
+function toggleAuthoringDraw() {
+  authoringDrawing = !authoringDrawing;
+  const button = document.getElementById('authoring-draw');
+  button.textContent = authoringDrawing ? 'Cancel drawing' : 'Draw exclusion';
+  cvs.style.cursor = authoringDrawing ? 'crosshair' : 'default';
+  updateTopDownDrawingSurface();
+}
+
+function nextAuthoringZoneId(name) {
+  const base = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'exclusion';
+  let id = base, suffix = 2;
+  while ((printer.exclusionZones || []).some(zone => zone.id === id)) id = `${base}-${suffix++}`;
+  return id;
+}
+
+function addAuthoringZone(rect) {
+  const name = document.getElementById('authoring-zone-name').value.trim() || 'Custom exclusion';
+  const zone = { id: nextAuthoringZoneId(name), name, type: 'custom', rect };
+  printer.exclusionZones = [...(printer.exclusionZones || []), zone];
+  topDownSelectedZoneId = zone.id;
+  renderAuthoringZones();
+  const rename = document.getElementById('authoring-rename');
+  if (rename) rename.disabled = false;
+  draw();
+  drawTopDownPreview();
+  if (currentView === '3d') refresh3DScene();
+}
+
+function exportModelDefinition() {
+  const definition = ModelDefinition.createModelDefinition({
+    id: printer.id,
+    name: printer.name,
+    version: printer.definitionVersion || 1,
+    frame: { x: 0, y: 0, w: printer.w, h: printer.h },
+    exclusionZones: printer.exclusionZones || [],
+  });
+  const blob = new Blob([ModelDefinition.serializeModelDefinition(definition)], { type: 'application/json' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `ft-ems-model-${printer.id}.json`;
+  link.click();
+  URL.revokeObjectURL(link.href);
 }
 
 function centerView() {
@@ -590,13 +839,12 @@ function addComponent(comp, color) {
 }
 
 function snap(v) {
-  // Snap to nearest hex grid position
-  return Math.round(v / HEX_SPACING) * HEX_SPACING;
+  // Existing component anchors snap each top-left coordinate independently.
+  return LayoutCore.snapCoordinate(v, HEX_SPACING);
 }
 
 function snapUp(v) {
-  // Snap to next higher hex grid position (ensures we move away from boundaries)
-  return Math.ceil(v / HEX_SPACING) * HEX_SPACING;
+  return LayoutCore.snapUpCoordinate(v, HEX_SPACING);
 }
 
 function removeSelected() {
@@ -617,8 +865,7 @@ function resizeCanvas() {
 function toCanvas(mx, my) { return { x: (mx - panX) / scale, y: (my - panY) / scale }; }
 
 function getBounds(c) {
-  if (c.rotation % 2 === 0) return { x: c.x, y: c.y, w: c.w, h: c.h };
-  return { x: c.x, y: c.y, w: c.h, h: c.w };
+  return LayoutCore.getBounds(c);
 }
 
 function rotateComponent(c) {
@@ -657,29 +904,73 @@ function hitTest(mx, my) {
   return null;
 }
 
-function checkCollisions() {
-  for (const c of placed) c._col = false;
-  for (let i = 0; i < placed.length; i++) {
-    const a = getBounds(placed[i]);
-    for (let j = i + 1; j < placed.length; j++) {
-      const b = getBounds(placed[j]);
-      // Include padding around each component for cable duct clearance
-      if (a.x - COMP_PAD < b.x + b.w + COMP_PAD && a.x + a.w + COMP_PAD > b.x - COMP_PAD &&
-          a.y - COMP_PAD < b.y + b.h + COMP_PAD && a.y + a.h + COMP_PAD > b.y - COMP_PAD) {
-        placed[i]._col = true; placed[j]._col = true;
-      }
+function annotateLayoutIssues() {
+  const metadataIssues = LayoutCore.validateExclusionZones(printer.exclusionZones || []);
+  if (metadataIssues.length) {
+    for (const c of placed) {
+      c._issues = metadataIssues;
+      c._col = true;
     }
+    const issue = metadataIssues[0];
+    document.getElementById('canvas-info').textContent = `Invalid exclusion metadata: ${issue.zoneId} (${issue.reason})`;
+    return;
   }
+  for (const c of placed) {
+    c._issues = LayoutCore.getPlacementIssues(c, placed, printer, {
+      padding: COMP_PAD,
+      exclusionPadding: COMP_PAD,
+    });
+    c._col = c._issues.length > 0;
+  }
+  const info = document.getElementById('canvas-info');
+  const issueOwner = selected?._issues?.length ? selected : placed.find(c => c._issues?.length);
+  const issue = issueOwner?._issues?.[0];
+  const prefix = selected === issueOwner ? '' : `Layout invalid: ${issueOwner?.name} — `;
+  if (issue?.type === 'excluded-area') info.textContent = `${prefix}Inside exclusion: ${issue.zoneName || issue.zoneId}`;
+  else if (issue?.type === 'invalid-exclusion-zone') info.textContent = `Invalid exclusion metadata: ${issue.zoneId} (${issue.reason})`;
+  else if (issue?.type === 'component-collision') info.textContent = `${prefix}Overlaps another component`;
+  else if (issue?.type === 'outside-frame') info.textContent = `${prefix}Outside printer frame`;
+  else info.textContent = 'Scroll: Zoom | Alt+Drag: Pan | R: Rotate | D: Duplicate | L: Lock | Del: Remove';
 }
 
 function drawHex(cx, cy, r) {
   ctx.beginPath();
   for (let i = 0; i < 6; i++) {
-    const a = Math.PI / 3 * i - Math.PI / 6;
+    const a = Math.PI / 3 * i;
     const x = cx + r * Math.cos(a), y = cy + r * Math.sin(a);
     i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
   }
   ctx.closePath();
+}
+
+function drawHoneycombGrid() {
+  const radius = 9;
+  const columnStep = radius * 1.5;
+  const rowStep = radius * Math.sqrt(3);
+  const startX = -radius;
+  const startY = -radius;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(FRAME_MARGIN, FRAME_MARGIN, printer.w - FRAME_MARGIN * 2, printer.h - FRAME_MARGIN * 2);
+  ctx.clip();
+  ctx.fillStyle = themeColor('--canvas-bg');
+  ctx.fillRect(FRAME_MARGIN, FRAME_MARGIN, printer.w - FRAME_MARGIN * 2, printer.h - FRAME_MARGIN * 2);
+  ctx.lineWidth = 3.6 / scale;
+  ctx.strokeStyle = themeColor('--canvas-frame');
+  ctx.fillStyle = themeColor('--canvas-cell');
+
+  let column = 0;
+  for (let x = startX; x <= printer.w + radius; x += columnStep) {
+    const yOffset = (column % 2) * rowStep / 2;
+    for (let y = startY + yOffset; y <= printer.h + radius; y += rowStep) {
+      drawHex(x, y, radius);
+      ctx.fill();
+      ctx.stroke();
+    }
+    column++;
+  }
+  ctx.restore();
 }
 
 function updateObjectToolbar() {
@@ -729,25 +1020,21 @@ function draw() {
   ctx.translate(panX, panY);
   ctx.scale(scale, scale);
 
-  // Frame bg
-  ctx.fillStyle = themeColor('--canvas-bg');
+  // Solid printed frame and inset honeycomb field.
+  ctx.fillStyle = themeColor('--canvas-frame');
   ctx.fillRect(0, 0, printer.w, printer.h);
+  drawHoneycombGrid();
 
-  // Hex grid — matches FT EMS standoff pattern (22mm center-to-center)
-  let col = 0;
-  for (let x = HEX_OFFSET_X; x <= printer.w - HEX_OFFSET_X; x += HEX_SPACING) {
-    const yOff = (col % 2 === 0) ? HEX_OFFSET_Y : HEX_OFFSET_Y + HEX_ROW / 2;
-    for (let y = yOff; y <= printer.h - HEX_OFFSET_Y; y += HEX_ROW) {
-      // Map from panel-bottom-origin to canvas-top-origin
-      const cy = printer.h - y;
-      ctx.strokeStyle = themeColor('--canvas-grid');
-      ctx.lineWidth = 0.3 / scale;
-      drawHex(x, cy, HEX_R);
-      ctx.stroke();
-      ctx.fillStyle = themeColor('--canvas-dot');
-      ctx.beginPath(); ctx.arc(x, cy, 1.0, 0, Math.PI * 2); ctx.fill();
-    }
-    col++;
+  drawExclusionZones(ctx, 1 / scale);
+
+  drawExclusionZones(ctx, 1 / scale);
+  drawAuthoringZoneControls(ctx, 1 / scale);
+  if (authoringPreview) {
+    ctx.fillStyle = 'rgba(78,204,163,.28)';
+    ctx.strokeStyle = '#4ecca3';
+    ctx.lineWidth = 1 / scale;
+    ctx.fillRect(authoringPreview.x, authoringPreview.y, authoringPreview.w, authoringPreview.h);
+    ctx.strokeRect(authoringPreview.x, authoringPreview.y, authoringPreview.w, authoringPreview.h);
   }
 
   // Frame border
@@ -770,7 +1057,7 @@ function draw() {
 
 
   // Components
-  checkCollisions();
+  annotateLayoutIssues();
   for (const c of placed) {
     const b = getBounds(c), isSel = c === selected;
     
@@ -821,6 +1108,28 @@ function draw() {
   ctx.restore();
 }
 
+function drawExclusionZones(target, lineWidth = 1) {
+  if (LayoutCore.validateExclusionZones(printer.exclusionZones || []).length) return;
+  target.save();
+  target.beginPath();
+  target.rect(0, 0, printer.w, printer.h);
+  target.clip();
+  target.fillStyle = themeColor('--exclusion-fill');
+  target.strokeStyle = themeColor('--exclusion-stroke');
+  target.lineWidth = lineWidth;
+  for (const zone of printer.exclusionZones || []) {
+    const points = LayoutCore.getExclusionPoints(zone);
+    if (!points.length) continue;
+    target.beginPath();
+    target.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) target.lineTo(points[i].x, points[i].y);
+    target.closePath();
+    target.fill();
+    target.stroke();
+  }
+  target.restore();
+}
+
 function wrapText(text, x, y, maxW, lineH) {
   const words = text.split(' ');
   let lines = [], line = '';
@@ -850,12 +1159,230 @@ function setupCanvasEvents() {
   cvs.addEventListener('wheel', onWheel, { passive: false });
   cvs.addEventListener('contextmenu', e => e.preventDefault());
   document.addEventListener('keydown', onKey);
+  const topDownLayer = document.getElementById('topdown-draw-layer');
+  topDownLayer.addEventListener('mousedown', onTopDownMouseDown);
+  topDownLayer.addEventListener('mousemove', onTopDownMouseMove);
+  topDownLayer.addEventListener('mouseup', onTopDownMouseUp);
+}
+
+function drawAuthoringZoneControls(target, lineWidth = 1) {
+  if (!AUTHORING_MODE || !topDownSelectedZoneId) return;
+  const zone = (printer.exclusionZones || []).find(item => item.id === topDownSelectedZoneId);
+  if (!zone?.rect) return;
+  const { x, y, w, h } = zone.rect;
+  target.save();
+  target.fillStyle = 'rgba(78,204,163,.18)';
+  target.strokeStyle = '#4ecca3';
+  target.lineWidth = 2 * lineWidth;
+  target.fillRect(x, y, w, h);
+  target.strokeRect(x, y, w, h);
+  target.fillStyle = '#4ecca3';
+  for (const point of [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]) {
+    target.fillRect(point[0] - 5 * lineWidth, point[1] - 5 * lineWidth, 10 * lineWidth, 10 * lineWidth);
+  }
+  target.fillStyle = '#e94560';
+  target.fillRect(x + w - 12 * lineWidth, y - 12 * lineWidth, 18 * lineWidth, 18 * lineWidth);
+  target.strokeStyle = '#ffffff';
+  target.lineWidth = 2 * lineWidth;
+  target.beginPath();
+  target.moveTo(x + w - 8 * lineWidth, y - 8 * lineWidth);
+  target.lineTo(x + w + 2 * lineWidth, y + 2 * lineWidth);
+  target.moveTo(x + w + 2 * lineWidth, y - 8 * lineWidth);
+  target.lineTo(x + w - 8 * lineWidth, y + 2 * lineWidth);
+  target.stroke();
+  target.restore();
+}
+
+function topDownFrameRect() {
+  const layer = document.getElementById('topdown-draw-layer');
+  const aspect = layer.width / layer.height;
+  const frameAspect = printer.w / printer.h;
+  let width, height;
+  if (aspect > frameAspect) { height = layer.height; width = height * frameAspect; }
+  else { width = layer.width; height = width / frameAspect; }
+  return { x: (layer.width - width) / 2, y: (layer.height - height) / 2, width, height };
+}
+
+function topDownPoint(event) {
+  const layer = document.getElementById('topdown-draw-layer');
+  const bounds = layer.getBoundingClientRect();
+  const frame = topDownFrameRect();
+  return {
+    x: Math.max(0, Math.min(printer.w, (event.clientX - bounds.left - frame.x) * printer.w / frame.width)),
+    y: Math.max(0, Math.min(printer.h, (event.clientY - bounds.top - frame.y) * printer.h / frame.height)),
+  };
+}
+
+function drawTopDownPreview() {
+  const layer = document.getElementById('topdown-draw-layer');
+  const layerCtx = layer.getContext('2d');
+  layerCtx.clearRect(0, 0, layer.width, layer.height);
+  const frame = topDownFrameRect();
+  const toPixels = zone => ({
+    x: frame.x + zone.x * frame.width / printer.w,
+    y: frame.y + zone.y * frame.height / printer.h,
+    w: zone.w * frame.width / printer.w,
+    h: zone.h * frame.height / printer.h,
+  });
+  layerCtx.lineWidth = 2;
+  for (const zone of printer.exclusionZones || []) {
+    const rect = toPixels(zone.rect);
+    const selected = zone.id === topDownSelectedZoneId;
+    layerCtx.fillStyle = selected ? 'rgba(78,204,163,.18)' : 'rgba(233,69,96,.12)';
+    layerCtx.strokeStyle = selected ? '#4ecca3' : '#e94560';
+    layerCtx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    layerCtx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+    if (selected) {
+      layerCtx.fillStyle = '#4ecca3';
+      for (const point of [[rect.x, rect.y], [rect.x + rect.w, rect.y], [rect.x, rect.y + rect.h], [rect.x + rect.w, rect.y + rect.h]]) {
+        layerCtx.fillRect(point[0] - 5, point[1] - 5, 10, 10);
+      }
+      layerCtx.fillStyle = '#e94560';
+      layerCtx.fillRect(rect.x + rect.w - 12, rect.y - 12, 18, 18);
+      layerCtx.strokeStyle = '#ffffff';
+      layerCtx.lineWidth = 2;
+      layerCtx.beginPath();
+      layerCtx.moveTo(rect.x + rect.w - 8, rect.y - 8);
+      layerCtx.lineTo(rect.x + rect.w + 2, rect.y + 2);
+      layerCtx.moveTo(rect.x + rect.w + 2, rect.y - 8);
+      layerCtx.lineTo(rect.x + rect.w - 8, rect.y + 2);
+      layerCtx.stroke();
+    }
+  }
+  if (topDownDrawPreview) {
+    const rect = toPixels(topDownDrawPreview);
+    layerCtx.fillStyle = 'rgba(78,204,163,.28)';
+    layerCtx.strokeStyle = '#4ecca3';
+    layerCtx.lineWidth = 2;
+    layerCtx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    layerCtx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+  }
+}
+
+function resizeTopDownDrawingSurface() {
+  const layer = document.getElementById('topdown-draw-layer');
+  if (!layer) return;
+  const container = document.getElementById('view-3d');
+  layer.width = Math.max(1, Math.round(container.clientWidth));
+  layer.height = Math.max(1, Math.round(container.clientHeight));
+  drawTopDownPreview();
+}
+
+function onTopDownMouseDown(event) {
+  if (event.button !== 0) return;
+  const point = topDownPoint(event);
+  const frame = topDownFrameRect();
+  const px = event.clientX - document.getElementById('topdown-draw-layer').getBoundingClientRect().left;
+  const py = event.clientY - document.getElementById('topdown-draw-layer').getBoundingClientRect().top;
+  const hit = [...(printer.exclusionZones || [])].reverse().find(zone => {
+    const r = { x: frame.x + zone.rect.x * frame.width / printer.w, y: frame.y + zone.rect.y * frame.height / printer.h, w: zone.rect.w * frame.width / printer.w, h: zone.rect.h * frame.height / printer.h };
+    return px >= r.x - 8 && px <= r.x + r.w + 8 && py >= r.y - 14 && py <= r.y + r.h + 8;
+  });
+  if (hit) {
+    const rect = { x: frame.x + hit.rect.x * frame.width / printer.w, y: frame.y + hit.rect.y * frame.height / printer.h, w: hit.rect.w * frame.width / printer.w, h: hit.rect.h * frame.height / printer.h };
+    selectAuthoringZone(hit.id);
+    if (px >= rect.x + rect.w - 14 && px <= rect.x + rect.w + 8 && py >= rect.y - 14 && py <= rect.y + 10) {
+      deleteAuthoringZone(hit.id);
+      event.preventDefault();
+      return;
+    }
+    const corners = [[rect.x, rect.y, 'nw'], [rect.x + rect.w, rect.y, 'ne'], [rect.x, rect.y + rect.h, 'sw'], [rect.x + rect.w, rect.y + rect.h, 'se']];
+    const corner = corners.find(([x, y]) => Math.hypot(px - x, py - y) <= 12);
+    topDownZoneDrag = { zone: hit, mode: corner ? 'resize' : 'move', corner: corner?.[2], start: point, original: { ...hit.rect } };
+    drawTopDownPreview();
+    event.preventDefault();
+    return;
+  }
+  if (!authoringDrawing) return;
+  topDownDrawStart = point;
+  topDownDrawPreview = { x: point.x, y: point.y, w: 0, h: 0 };
+  drawTopDownPreview();
+  event.preventDefault();
+}
+
+function onTopDownMouseMove(event) {
+  if (topDownZoneDrag) {
+    updateAuthoringZoneDrag(topDownPoint(event));
+    return;
+  }
+  if (!topDownDrawStart) return;
+  const point = topDownPoint(event);
+  topDownDrawPreview = {
+    x: Math.min(topDownDrawStart.x, point.x), y: Math.min(topDownDrawStart.y, point.y),
+    w: Math.abs(point.x - topDownDrawStart.x), h: Math.abs(point.y - topDownDrawStart.y),
+  };
+  drawTopDownPreview();
+}
+
+function updateAuthoringZoneDrag(point) {
+  const zone = topDownZoneDrag.zone;
+  const original = topDownZoneDrag.original;
+  if (topDownZoneDrag.mode === 'move') {
+    zone.rect.x = Math.max(0, Math.min(printer.w - original.w, original.x + point.x - topDownZoneDrag.start.x));
+    zone.rect.y = Math.max(0, Math.min(printer.h - original.h, original.y + point.y - topDownZoneDrag.start.y));
+  } else {
+    const right = original.x + original.w;
+    const bottom = original.y + original.h;
+    const left = topDownZoneDrag.corner.includes('w') ? Math.min(point.x, right - 1) : original.x;
+    const top = topDownZoneDrag.corner.includes('n') ? Math.min(point.y, bottom - 1) : original.y;
+    const nextRight = topDownZoneDrag.corner.includes('e') ? Math.max(point.x, left + 1) : right;
+    const nextBottom = topDownZoneDrag.corner.includes('s') ? Math.max(point.y, top + 1) : bottom;
+    zone.rect.x = Math.max(0, left); zone.rect.y = Math.max(0, top);
+    zone.rect.w = Math.min(printer.w - zone.rect.x, nextRight - zone.rect.x);
+    zone.rect.h = Math.min(printer.h - zone.rect.y, nextBottom - zone.rect.y);
+  }
+  renderAuthoringZones();
+  drawTopDownPreview();
+  draw();
+}
+
+function onTopDownMouseUp() {
+  if (topDownZoneDrag) {
+    topDownZoneDrag = null;
+    renderAuthoringZones();
+    drawTopDownPreview();
+    if (currentView === '3d') refresh3DScene();
+    return;
+  }
+  if (!topDownDrawStart) return;
+  if (topDownDrawPreview.w >= 1 && topDownDrawPreview.h >= 1) addAuthoringZone({ ...topDownDrawPreview });
+  topDownDrawStart = null;
+  topDownDrawPreview = null;
+  drawTopDownPreview();
 }
 
 function onMouseDown(e) {
   if (currentView !== '2d') return;
   const rect = cvs.getBoundingClientRect();
   const mx = e.clientX-rect.left, my = e.clientY-rect.top;
+  if (AUTHORING_MODE && authoringDrawing && e.button === 0) {
+    const point = toCanvas(mx, my);
+    authoringDrag = { x: point.x, y: point.y };
+    authoringPreview = { x: point.x, y: point.y, w: 0, h: 0 };
+    e.preventDefault();
+    return;
+  }
+  if (AUTHORING_MODE && e.button === 0) {
+    const point = toCanvas(mx, my);
+    const zone = [...(printer.exclusionZones || [])].reverse().find(item => {
+      const r = item.rect;
+      return r && point.x >= r.x && point.x <= r.x + r.w && point.y >= r.y && point.y <= r.y + r.h;
+    });
+    if (zone) {
+      selectAuthoringZone(zone.id);
+      const r = zone.rect;
+      const corner = [[r.x, r.y, 'nw'], [r.x + r.w, r.y, 'ne'], [r.x, r.y + r.h, 'sw'], [r.x + r.w, r.y + r.h, 'se']]
+        .find(([x, y]) => Math.hypot(point.x - x, point.y - y) <= 12 / scale);
+      if (point.x >= r.x + r.w - 14 / scale && point.x <= r.x + r.w + 8 / scale && point.y >= r.y - 14 / scale && point.y <= r.y + 10 / scale) {
+        deleteAuthoringZone(zone.id);
+      } else {
+        topDownZoneDrag = { zone, mode: corner ? 'resize' : 'move', corner: corner?.[2], start: point, original: { ...r } };
+      }
+      draw();
+      e.preventDefault();
+      return;
+    }
+  }
   if (e.button === 1 || (e.button === 0 && e.altKey)) {
     panning = true; panStart = { x: e.clientX-panX, y: e.clientY-panY };
     cvs.style.cursor = 'grabbing'; e.preventDefault(); return;
@@ -878,6 +1405,19 @@ function onMouseMove(e) {
   if (currentView !== '2d') return;
   const rect = cvs.getBoundingClientRect();
   const mx = e.clientX-rect.left, my = e.clientY-rect.top;
+  if (topDownZoneDrag) {
+    updateAuthoringZoneDrag(toCanvas(mx, my));
+    return;
+  }
+  if (authoringDrag) {
+    const point = toCanvas(mx, my);
+    authoringPreview = {
+      x: Math.min(authoringDrag.x, point.x), y: Math.min(authoringDrag.y, point.y),
+      w: Math.abs(point.x - authoringDrag.x), h: Math.abs(point.y - authoringDrag.y),
+    };
+    draw();
+    return;
+  }
   if (panning) { panX = e.clientX-panStart.x; panY = e.clientY-panStart.y; draw(); return; }
   if (dragging) {
     const p = toCanvas(mx, my);
@@ -889,7 +1429,22 @@ function onMouseMove(e) {
   cvs.style.cursor = hit ? (hit._locked ? 'not-allowed' : 'move') : 'default';
 }
 
-function onMouseUp() {
+function onMouseUp(e) {
+  if (topDownZoneDrag) {
+    topDownZoneDrag = null;
+    renderAuthoringZones();
+    drawTopDownPreview();
+    if (currentView === '3d') refresh3DScene();
+    draw();
+    return;
+  }
+  if (authoringDrag) {
+    if (authoringPreview.w >= 1 && authoringPreview.h >= 1) addAuthoringZone({ ...authoringPreview });
+    authoringDrag = null;
+    authoringPreview = null;
+    draw();
+    return;
+  }
   if (dragging) {
     clampToFrame(dragging.comp);
     draw();
@@ -934,6 +1489,8 @@ function init3D() {
 
   camera3d = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 1, 5000);
   camera3d.position.set(0, 400, 500);
+  topDownCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 5000);
+  topDownCamera.up.set(0, 0, -1);
 
   renderer3d = new THREE.WebGLRenderer({ antialias: true });
   renderer3d.setSize(container.clientWidth, container.clientHeight);
@@ -943,6 +1500,7 @@ function init3D() {
   controls3d = new OrbitControls(camera3d, renderer3d.domElement);
   controls3d.enableDamping = true;
   controls3d.dampingFactor = 0.1;
+  controls3d.enabled = !topDown3D;
 
   // Lights
   scene3d.add(new THREE.AmbientLight(0xffffff, 0.5));
@@ -951,6 +1509,7 @@ function init3D() {
   const dl2 = new THREE.DirectionalLight(0x6688cc, 0.3);
   dl2.position.set(-200, 200, -100); scene3d.add(dl2);
 
+  resize3D();
   animate3D();
 }
 
@@ -959,14 +1518,29 @@ function resize3D() {
   const container = document.getElementById('view-3d');
   camera3d.aspect = container.clientWidth / container.clientHeight;
   camera3d.updateProjectionMatrix();
+  const aspect = container.clientWidth / container.clientHeight;
+  const frameAspect = printer.w / printer.h;
+  if (aspect > frameAspect) {
+    topDownCamera.top = printer.h / 2;
+    topDownCamera.bottom = -printer.h / 2;
+    topDownCamera.left = -printer.h * aspect / 2;
+    topDownCamera.right = printer.h * aspect / 2;
+  } else {
+    topDownCamera.left = -printer.w / 2;
+    topDownCamera.right = printer.w / 2;
+    topDownCamera.top = printer.w / aspect / 2;
+    topDownCamera.bottom = -printer.w / aspect / 2;
+  }
+  topDownCamera.updateProjectionMatrix();
   renderer3d.setSize(container.clientWidth, container.clientHeight);
+  resizeTopDownDrawingSurface();
 }
 
 function animate3D() {
   requestAnimationFrame(animate3D);
   if (currentView !== '3d' || !renderer3d) return;
-  controls3d.update();
-  renderer3d.render(scene3d, camera3d);
+  if (!topDown3D) controls3d.update();
+  renderer3d.render(scene3d, topDown3D ? topDownCamera : camera3d);
 }
 
 // ============== HARDWARE 3D MODELS ==============
@@ -1387,15 +1961,22 @@ function build3DScene() {
       });
       // Center the group at the combined center
       frameGroup.position.set(-combCenter.x, -combCenter.y, -combCenter.z);
-      // Wrap in outer group to rotate around world origin after centering
-      const frameWrapper = new THREE.Group();
-      frameWrapper.add(frameGroup);
-      // Rotate so thinnest native axis → Y (up): native is ~470x470x68
+      // First orient the native STL so its thinnest axis is vertical.
+      const frameOrientation = new THREE.Group();
+      frameOrientation.add(frameGroup);
+      // Rotate so the thinnest native axis becomes Y (up).
       const dims = [{a:'x',v:combSize.x},{a:'y',v:combSize.y},{a:'z',v:combSize.z}].sort((a,b)=>a.v-b.v);
-      if (dims[0].a === 'z') frameWrapper.rotation.x = -Math.PI/2;
-      else if (dims[0].a === 'x') frameWrapper.rotation.z = -Math.PI/2;
+      if (dims[0].a === 'z') frameOrientation.rotation.x = -Math.PI/2;
+      else if (dims[0].a === 'x') frameOrientation.rotation.z = -Math.PI/2;
       else if (dims[0].a === 'y') { /* already correct */ }
+
+      // Native STL front/right orientation is not standardized. Apply explicit
+      // per-printer yaw after flattening so the 3D footprint matches logical W/H.
+      const frameWrapper = new THREE.Group();
+      frameWrapper.add(frameOrientation);
+      frameWrapper.rotation.y = (printer.frameYaw || 0) * Math.PI / 180;
       frameWrapper.userData.dynamic = true;
+      frameWrapper.userData.frameId = printer.id;
       scene3d.add(frameWrapper);
       // Compute frame surface Y: hex pattern is 4mm from bottom of frame STL
       frameWrapper.updateMatrixWorld(true);
@@ -1545,9 +2126,38 @@ function build3DScene() {
     scene3d.add(sprite);
   }
 
+  // Show the same exclusion zones as the 2D planner. The transparent raised
+  // overlays make the no-placement areas legible from the top-down camera.
+  const exclusionMat = new THREE.MeshPhongMaterial({
+    color: 0xff5c5c,
+    transparent: true,
+    opacity: 0.45,
+    depthWrite: false,
+  });
+  for (const zone of printer.exclusionZones || []) {
+    const rect = zone.rect;
+    if (!rect || rect.w <= 0 || rect.h <= 0) continue;
+    const zoneGeo = new THREE.BoxGeometry(rect.w, 1.5, rect.h);
+    const zoneMesh = new THREE.Mesh(zoneGeo, exclusionMat);
+    zoneMesh.position.set(
+      ox + rect.x + rect.w / 2,
+      frameTopY + 0.75,
+      oz + rect.y + rect.h / 2,
+    );
+    zoneMesh.userData.dynamic = true;
+    zoneMesh.userData.exclusionZoneId = zone.id;
+    scene3d.add(zoneMesh);
+  }
+
   // Point camera at center
   controls3d.target.set(0, 0, 0);
-  camera3d.position.set(pw * 0.6, pw * 0.8, pw * 0.9);
+  if (topDown3D) {
+    const distance = Math.max(pw, ph) * 1.35;
+    topDownCamera.position.set(0, distance, 0);
+    topDownCamera.lookAt(0, 0, 0);
+  } else {
+    camera3d.position.set(pw * 0.6, pw * 0.8, pw * 0.9);
+  }
   controls3d.update();
 }
 
@@ -1575,7 +2185,7 @@ function showChecklist() {
     counts[c.name] = (counts[c.name] || 0) + 1;
     if (c.stl) stls[c.name] = c.stl;
   }
-  const printerName = PRINTERS.find(p => p.id === printer.id).name;
+  const printerName = printer.name;
   const rows = Object.entries(counts).sort((a,b) => a[0].localeCompare(b[0]))
     .map(([name, count]) => `
       <tr>
@@ -1630,9 +2240,14 @@ function exportChecklistCSV() {
 // ============== SAVE/LOAD/EXPORT ==============
 function saveLayout() {
   const data = {
-    version: 4, printer: printer.id,
+    version: 5, printer: printer.id,
+    ...(printer.id === 'custom' ? { customFrame: { width: printer.w, height: printer.h } } : {}),
 
     components: placed.map(c => ({ name: c.name, x: c.x, y: c.y, w: c.w, h: c.h, rotation: c.rotation, catColor: c.catColor, stl: c.stl, orient: c.orient || 'flat', locked: c._locked || false })),
+    ...(printer.id === 'custom' ? {
+      customFrame: { width: printer.w, height: printer.h },
+      exclusionZones: customExclusionZones,
+    } : {}),
   };
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -1650,9 +2265,15 @@ function loadLayout() {
     reader.onload = (ev) => {
       try {
         const data = JSON.parse(ev.target.result);
-        if (data.printer) {
+        if (data.printer === 'custom' && data.customFrame) {
+          customExclusionZones = Array.isArray(data.exclusionZones) ? data.exclusionZones : [];
+          document.getElementById('custom-frame-width').value = data.customFrame.width;
+          document.getElementById('custom-frame-height').value = data.customFrame.height;
+          document.getElementById('printer').value = 'custom';
+          applyCustomFrame();
+        } else if (data.printer) {
           const p = PRINTERS.find(pr => pr.id === data.printer);
-          if (p) { printer = p; document.getElementById('printer').value = p.id; }
+          if (p) { printer = p; document.getElementById('printer').value = p.id; updateFrameDimensions(); }
         }
 
         placed = (data.components || []).map(c => ({ ...c, id: nextId++, _locked: c.locked || false, _col: false }));
@@ -1689,7 +2310,7 @@ function exportImage() {
   const ex = ec.getContext('2d');
   ex.fillStyle = themeColor('--bg'); ex.fillRect(0, 0, ew, eh);
   ex.fillStyle = themeColor('--highlight'); ex.font = `bold ${14*es}px sans-serif`; ex.textAlign = 'left';
-  ex.fillText(`FT EMS — ${PRINTERS.find(p=>p.id===printer.id).name}`, pad*es*0.4, 20*es);
+  ex.fillText(`FT EMS — ${printer.name}`, pad*es*0.4, 20*es);
   ex.save(); ex.translate(pad*es, (pad+10)*es); ex.scale(es, es);
   ex.fillStyle = themeColor('--canvas-bg'); ex.fillRect(0, 0, printer.w, printer.h);
   // Hex dots
@@ -1699,6 +2320,7 @@ function exportImage() {
       ex.beginPath(); ex.arc(x, y, 0.8, 0, Math.PI*2); ex.fill();
     }
   }
+  drawExclusionZones(ex, 0.75);
   ex.strokeStyle = themeColor('--canvas-border'); ex.lineWidth = 1.5; ex.strokeRect(0, 0, printer.w, printer.h);
   for (const c of placed) {
     const b = getBounds(c);
@@ -1723,7 +2345,7 @@ function showSuggestLayout() {
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
 
-  const printerName = PRINTERS.find(p => p.id === printer.id)?.name || printer.id;
+  const printerName = printer.name;
   let catHtml = '';
   CATEGORIES.forEach((cat, ci) => {
     let itemsHtml = '';
@@ -1840,7 +2462,7 @@ function runSuggestLayout(modal) {
 
   if (checkedComps.length === 0 && checkedDucts.length === 0) return;
 
-  console.log(`Running SA layout for ${checkedComps.length} components + ${checkedDucts.length} cable ducts...`);
+  console.log(`Running shared layout for ${checkedComps.length} components + ${checkedDucts.length} cable ducts...`);
 
   let placedComponents = [];
   
@@ -1852,11 +2474,34 @@ function runSuggestLayout(modal) {
     
     console.log(`Cable duct aware SA: reserving ${reservedMargin}mm edge margin (cable duct margin: ${CABLE_DUCT_MARGIN}mm + padding: ${COMP_PAD}mm, base: ${FRAME_MARGIN}mm)`);
     
-    // Use reserved margin for component placement
-    const seededComponents = seedPlacement(checkedComps, reservedMargin);
-    placedComponents = deterministicGridPlacement(seededComponents, printer.w, printer.h, reservedMargin);
-    
+    const result = LayoutCore.placeComponents({
+      frame: printer,
+      margin: reservedMargin,
+      padding: COMP_PAD,
+      exclusionPadding: COMP_PAD,
+      gridStep: HEX_SPACING,
+      fixed: placed,
+      components: checkedComps.map((entry, index) => ({
+        ...entry.comp,
+        id: `suggest-${index}`,
+        x: 0, y: 0, rotation: 0,
+        catColor: entry.color,
+        stl: entry.comp.stl || '',
+        orient: entry.comp.orient || 'flat',
+      })),
+    });
+    placedComponents = result.placed.map(c => ({
+      ...c,
+      id: nextId++,
+      _locked: false,
+      _col: false,
+    }));
     placed.push(...placedComponents);
+    if (result.unplaced.length) {
+      const names = result.unplaced.map(c => c.name).join(', ');
+      console.warn(`Could not place ${result.unplaced.length} component(s): ${names}`);
+      alert(`Could not place: ${names}. No invalid fallback placement was added.`);
+    }
   }
 
   // Phase 2: Place cable ducts around/between components
@@ -2699,6 +3344,10 @@ function placeCableDucts(ductList, existingComponents) {
   function isSpotFree(x, y, w, h) {
     const key = `${Math.round(x/5)},${Math.round(y/5)}`; // 5mm grid for fast lookup
     if (usedSpots.has(key)) return false;
+    const exclusionCandidate = { x: snap(x), y: snap(y), w, h, rotation: 0 };
+    if (!LayoutCore.validatePlacement(exclusionCandidate, [], printer, { exclusionPadding: COMP_PAD })) {
+      return false;
+    }
     
     // Check against existing components (use getBounds for position, but check against visual bounds)
     for (const comp of existingComponents) {
@@ -2954,42 +3603,36 @@ function placeCableDucts(ductList, existingComponents) {
   return result;
 }
 
-// Auto-place existing placed components (re-arrange using SA)
+// Auto-place existing placed components using the same deterministic engine as Suggest Layout.
 function autoPlaceExisting() {
   if (placed.length === 0) { alert('No components to arrange. Use "Suggest Layout" to add components first.'); return; }
-  const unlocked = placed.filter(c => !c._locked);
+  const unlocked = placed.filter(c => !c._locked && !c.name.toLowerCase().includes('cable duct'));
   if (unlocked.length === 0) { alert('All components are locked. Unlock some (L key) to auto-place.'); return; }
 
-  console.log(`Auto-placing ${unlocked.length} unlocked components using SA...`);
-
-  // Build component list from unlocked placements
-  const components = unlocked.map(c => ({
-    comp: { name: c.name, w: c.w, h: c.h, stl: c.stl, orient: c.orient },
-    color: c.catColor,
-    catId: getCatIdForComp(c.name),
-  }));
+  console.log(`Auto-placing ${unlocked.length} unlocked components using shared layout...`);
 
   // Calculate margin before filtering placed (need full component set for duct detection)
   const hasLDucts = placed.some(c => c.name.toLowerCase().includes('cable duct l'));
   const reservedMargin = hasLDucts ? Math.max(FRAME_MARGIN, CABLE_DUCT_MARGIN + COMP_PAD) : FRAME_MARGIN;
 
-  // Remove unlocked components from placed array
-  placed = placed.filter(c => c._locked);
+  const fixed = placed.filter(c => c._locked || c.name.toLowerCase().includes('cable duct'));
+  const result = LayoutCore.placeComponents({
+    frame: printer,
+    margin: reservedMargin,
+    padding: COMP_PAD,
+    exclusionPadding: COMP_PAD,
+    gridStep: HEX_SPACING,
+    fixed,
+    components: unlocked,
+  });
+  if (result.unplaced.length) {
+    const names = result.unplaced.map(c => c.name).join(', ');
+    console.warn(`Auto Place could not place ${result.unplaced.length} component(s): ${names}`);
+    alert(`Auto Place could not place: ${names}. The existing layout was not changed.`);
+    return;
+  }
+  placed = [...fixed, ...result.placed];
   selected = null;
-
-  // Re-place using simulated annealing
-  const seededComponents = seedPlacement(components, reservedMargin);
-  
-  // Separate cable ducts (fixed) from regular components (optimizable) 
-  const cableDucts = placed.filter(c => c.name.toLowerCase().includes('cable duct'));
-  const nonDuctComponents = placed.filter(c => !c.name.toLowerCase().includes('cable duct'));
-  
-  // Merge with locked non-duct components for SA (SA will respect locked components as obstacles)
-  const allComponents = [...nonDuctComponents, ...seededComponents];
-  const optimizedComponents = annealLayout(allComponents, 3000);
-  
-  // Update placed array: keep cable ducts in original positions + optimized regular components
-  placed = [...cableDucts, ...optimizedComponents];
 
   updateBOM(); 
   draw();
@@ -3007,16 +3650,93 @@ function autoPlaceExisting() {
 
 
 
-// ============== GO ==============
-
-// Temporary compatibility bridge for the existing inline HTML handlers.
+// ============== LEGACY GLOBALS BRIDGE ==============
+// The planner began as a classic <script>, so inline HTML handlers (onclick=...)
+// and the Playwright tests reach its functions and state as window globals.
+// Module scope hides them, so mirror every top-level binding onto window.
+// Generated from the top-level declarations above; keep it in sync when adding
+// handlers that are called from index.html or from tests.
+Object.assign(window, { THREE, LayoutUI });
 Object.assign(window, {
-  setView, saveLayout, loadLayout, clearLayout, exportImage, showSuggestLayout,
-  autoPlaceExisting, setTheme, onPrinterChange, onSearch, duplicateSelected,
-  rotateComponent, toggleSelectedLock, removeSelected, showChecklist,
-  exportChecklistCSV, wizardFilter, runSuggestLayout,
+  readPreferences, writePreferences, processThumbQueue, loadStl, refresh3DScene, themeColor,
+  initTheme, setTheme, init, buildLibrary, onSearch, setView,
+  onPrinterChange, setPerspective3D, setTopDown3D, updateTopDownDrawingSurface, updateFrameDimensions, updateCustomFrameVisibility,
+  updateCustomExclusionVisibility, applyCustomFrame, addCustomExclusion, renderCustomExclusions, renderAuthoringZones, selectAuthoringZone,
+  renameSelectedAuthoringZone, formatMm, deleteAuthoringZone, toggleAuthoringDraw, nextAuthoringZoneId, addAuthoringZone,
+  exportModelDefinition, centerView, autoFitRotation, clampToFrame, addComponent, snap,
+  snapUp, removeSelected, resizeCanvas, toCanvas, getBounds, rotateComponent,
+  duplicateSelected, toggleSelectedLock, hitTest, annotateLayoutIssues, drawHex, drawHoneycombGrid,
+  updateObjectToolbar, draw, drawExclusionZones, wrapText, hexRgba, escapeHtml,
+  setupCanvasEvents, drawAuthoringZoneControls, topDownFrameRect, topDownPoint, drawTopDownPreview, resizeTopDownDrawingSurface,
+  onTopDownMouseDown, onTopDownMouseMove, updateAuthoringZoneDrag, onTopDownMouseUp, onMouseDown, onMouseMove,
+  onMouseUp, onWheel, onKey, init3D, resize3D, animate3D,
+  createHardwareModel, getCatId, build3DScene, updateBOM, showChecklist, exportChecklistCSV,
+  saveLayout, loadLayout, clearLayout, exportImage, showSuggestLayout, wizardToggleCat,
+  wizardFilter, runSuggestLayout, getCatIdForComp, hexGridSnapWithCheck, scoreLayout, getComponentHeat,
+  getConnectionStrength, getComponentCategoryId, matchesPattern, calculateAccessPenalty, getComponentServiceSide, isServiceSideBlocked,
+  seedPlacement, getComponentPlacementHint, getPriorityForHint, deterministicGridPlacement, generateCandidatePositions, isPositionValidForComponents,
+  calculateWastedSpace, annealLayout, placeCableDucts, autoPlaceExisting,
 });
-Object.defineProperty(window, 'selected', { get: () => selected });
+const legacyBindings = {
+  customExclusionZones: [() => customExclusionZones, (value) => { customExclusionZones = value; }],
+  printer: [() => printer, (value) => { printer = value; }],
+  placed: [() => placed, (value) => { placed = value; }],
+  selected: [() => selected, (value) => { selected = value; }],
+  nextId: [() => nextId, (value) => { nextId = value; }],
+  currentView: [() => currentView, (value) => { currentView = value; }],
+  topDown3D: [() => topDown3D, (value) => { topDown3D = value; }],
+  topDownDrawStart: [() => topDownDrawStart, (value) => { topDownDrawStart = value; }],
+  topDownDrawPreview: [() => topDownDrawPreview, (value) => { topDownDrawPreview = value; }],
+  topDownSelectedZoneId: [() => topDownSelectedZoneId, (value) => { topDownSelectedZoneId = value; }],
+  topDownZoneDrag: [() => topDownZoneDrag, (value) => { topDownZoneDrag = value; }],
+  scale: [() => scale, (value) => { scale = value; }],
+  panX: [() => panX, (value) => { panX = value; }],
+  panY: [() => panY, (value) => { panY = value; }],
+  dragging: [() => dragging, (value) => { dragging = value; }],
+  panning: [() => panning, (value) => { panning = value; }],
+  panStart: [() => panStart, (value) => { panStart = value; }],
+  authoringDrawing: [() => authoringDrawing, (value) => { authoringDrawing = value; }],
+  authoringDrag: [() => authoringDrag, (value) => { authoringDrag = value; }],
+  authoringPreview: [() => authoringPreview, (value) => { authoringPreview = value; }],
+  thumbBusy: [() => thumbBusy, (value) => { thumbBusy = value; }],
+  scene3d: [() => scene3d, (value) => { scene3d = value; }],
+  camera3d: [() => camera3d, (value) => { camera3d = value; }],
+  topDownCamera: [() => topDownCamera, (value) => { topDownCamera = value; }],
+  renderer3d: [() => renderer3d, (value) => { renderer3d = value; }],
+  controls3d: [() => controls3d, (value) => { controls3d = value; }],
+  stlCache: [() => stlCache, (value) => { stlCache = value; }],
+  sceneBuildVersion: [() => sceneBuildVersion, (value) => { sceneBuildVersion = value; }],
+  BASE_PRINTERS: [() => BASE_PRINTERS],
+  PRINTERS: [() => PRINTERS],
+  CATEGORIES: [() => CATEGORIES],
+  CONNECTION_RULES: [() => CONNECTION_RULES],
+  SA_WEIGHTS: [() => SA_WEIGHTS],
+  LOCAL_DEVELOPMENT_HOSTS: [() => LOCAL_DEVELOPMENT_HOSTS],
+  IS_LOCAL_DEVELOPMENT: [() => IS_LOCAL_DEVELOPMENT],
+  AUTHORING_MODE: [() => AUTHORING_MODE],
+  PREFERENCES_STORAGE_KEY: [() => PREFERENCES_STORAGE_KEY],
+  VALID_THEMES: [() => VALID_THEMES],
+  VALID_VIEWS: [() => VALID_VIEWS],
+  cvs: [() => cvs],
+  ctx: [() => ctx],
+  HEX_SPACING: [() => HEX_SPACING],
+  HEX_ROW: [() => HEX_ROW],
+  HEX_OFFSET_X: [() => HEX_OFFSET_X],
+  HEX_OFFSET_Y: [() => HEX_OFFSET_Y],
+  HEX_R: [() => HEX_R],
+  COMP_PAD: [() => COMP_PAD],
+  FRAME_MARGIN: [() => FRAME_MARGIN],
+  CABLE_DUCT_MARGIN: [() => CABLE_DUCT_MARGIN],
+  thumbQueue: [() => thumbQueue],
+  stlLoads: [() => stlLoads],
+  THEMES: [() => THEMES],
+  THEME_STORAGE_KEY: [() => THEME_STORAGE_KEY],
+  MaxRectsPacker: [() => MaxRectsPacker],
+};
+for (const [name, [get, set]] of Object.entries(legacyBindings)) {
+  Object.defineProperty(window, name, { configurable: true, get, set });
+}
 
+// ============== GO ==============
 console.log('🚀 FT EMS VISUALIZER LOADED - Build 2026-03-05-15:21 - NUCLEAR ANTI-CLUSTER v2.0 ACTIVE - GITHUB SYNC TEST');
 init(); centerView();
