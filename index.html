@@ -320,10 +320,6 @@ body { font-family: 'Segoe UI', system-ui, sans-serif; background: var(--bg); co
         </label>
         <label for="custom-frame-height">Height (mm)
           <input id="custom-frame-height" aria-label="Custom frame height (mm)" type="number" min="1" step="any" value="400">
-          <input id="custom-frame-width" aria-label="Custom frame width (mm)" type="number" min="1" step="1" value="400">
-        </label>
-        <label for="custom-frame-height">Height (mm)
-          <input id="custom-frame-height" aria-label="Custom frame height (mm)" type="number" min="1" step="1" value="400">
         </label>
       </div>
       <button class="btn" type="button" onclick="applyCustomFrame()">Apply custom frame</button>
@@ -404,7 +400,6 @@ const BASE_PRINTERS = [
     { stl: 'ems-files/ft-ems-trident-doom-rear-3-4.stl' },
     { stl: 'ems-files/ft-ems-trident-doom-rear-4-4.stl' },
   ]},
-  { id: 'sw',           name: 'Voron Switchwire',        w: 280, h: 177, frameYaw: -90, frameStls: [
   { id: 'sw',           name: 'Voron Switchwire',        w: 280, h: 177, frameYaw: -90, exclusionZones: [
     // Rounded outward from the raised rail's transformed STL bounds:
     // x 52.606..257.606, y 17.919..38.178 mm.
@@ -887,11 +882,6 @@ function onPrinterChange() {
   if (rename) rename.disabled = true;
   renderAuthoringZones();
   updateFrameDimensions();
-    return;
-  }
-  printer = PRINTERS.find(p => p.id === selectedId);
-  updateFrameDimensions();
-  printer = PRINTERS.find(p => p.id === document.getElementById('printer').value);
   writePreferences({ printerId: printer.id });
   centerView(); draw();
   if (currentView === '3d') refresh3DScene();
@@ -921,10 +911,6 @@ function updateFrameDimensions() {
   updateCustomExclusionVisibility();
   document.getElementById('frame-dimensions').textContent =
     `${printer.id === 'custom' ? 'Custom frame' : printer.name}: ${printer.w} × ${printer.h} mm`;
-function updateFrameDimensions() {
-  updateCustomFrameVisibility();
-  document.getElementById('frame-dimensions').textContent =
-    `${printer.name.startsWith('Custom') ? 'Custom frame' : printer.name}: ${printer.w} × ${printer.h} mm`;
 }
 
 function updateCustomFrameVisibility() {
@@ -1090,27 +1076,6 @@ function exportModelDefinition() {
   URL.revokeObjectURL(link.href);
 }
 
-  const status = document.getElementById('frame-dimensions');
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    status.textContent = 'Enter positive width and height values.';
-    return;
-  }
-
-  printer = { id: 'custom', name: `Custom — ${width}×${height}mm`, w: width, h: height };
-  const select = document.getElementById('printer');
-  let option = select.querySelector('option[value="custom"]');
-  if (!option) {
-    option = document.createElement('option');
-    option.value = 'custom';
-    select.appendChild(option);
-  }
-  option.textContent = printer.name;
-  select.value = 'custom';
-  updateFrameDimensions();
-  centerView();
-  draw();
-  if (currentView === '3d') refresh3DScene();
-}
 
 function centerView() {
   const wrap = document.getElementById('canvas-wrap');
