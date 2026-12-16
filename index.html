@@ -911,6 +911,7 @@ function updateFrameDimensions() {
   updateCustomExclusionVisibility();
   document.getElementById('frame-dimensions').textContent =
     `${printer.id === 'custom' ? 'Custom frame' : printer.name}: ${printer.w} × ${printer.h} mm`;
+  if (currentView === '3d') resize3D();
 }
 
 function updateCustomFrameVisibility() {
@@ -2634,7 +2635,7 @@ function clearLayout() {
 function exportImage() {
   if (currentView === '3d') {
     // Export 3D screenshot
-    renderer3d.render(scene3d, camera3d);
+    renderer3d.render(scene3d, topDown3D ? topDownCamera : camera3d);
     const a = document.createElement('a');
     a.href = renderer3d.domElement.toDataURL('image/png');
     a.download = `ft-ems-3d-${printer.id}.png`;
