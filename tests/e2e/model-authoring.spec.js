@@ -37,6 +37,9 @@ test('2D authoring selects an existing exclusion from the zone row', async ({ pa
 });
 
 test('top-down authoring is fixed and draws exclusions in printer coordinates', async ({ page }) => {
+  // Exercise authoring controls with fallback geometry. Separate asset tests
+  // verify the real STL data without the software renderer blocking this UI journey.
+  await page.route(/\.stl$/i, route => route.abort());
   await page.goto('/model-authoring.html');
   await page.selectOption('#printer', 'sw');
   await page.getByRole('button', { name: 'Top-down 3D' }).click();

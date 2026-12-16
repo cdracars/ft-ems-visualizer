@@ -73,6 +73,9 @@ const PRINTERS = [
   { id: 'enderwire',    name: 'EnderWire',               w: 248, h: 266, frameStls: [
     { stl: 'ems-files/FT_ems_swc_v2_frame.stl' },
   ]},
+  { id: 'annex-k3', name: 'Annex K3', w: 271, h: 280, frameStls: [
+    { stl: 'ems-files/ft-ems-annex-k3-frame.stl' },
+  ]},
 ];
 
 if (MODEL_EXCLUSIONS_ENABLED) {
